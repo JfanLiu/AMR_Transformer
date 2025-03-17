@@ -1,0 +1,12 @@
+{
+    "configurations": [
+        {
+            "name": "train_ours",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "train_ours.py",
+            "cwd": "${workspaceFolder}/src",
+            "console": "integratedTerminal"
+        },
+    ]
+}
