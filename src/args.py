@@ -5,6 +5,7 @@ class Args(Tap):
     output_dir: str = "result"
     """The directory to save the results to"""
     lr: float = 1.002E-0   # Initial learning rate
+    device = 1
     
     lr_step_size: int = 5  # LR decays every lr_step_size epochs
     num_epochs: int = 150  # Number of epochs to train for

@@ -194,7 +194,8 @@ class ShockFlowAutoDataset(CfdAutoDataset):
         self.stable_state_diff = stable_state_diff
 
         # The difference between input and output in number of frames.
-        self.time_step_size = int(self.delta_time / self.data_delta_time)
+        # self.time_step_size = int(self.delta_time / self.data_delta_time)
+        self.time_step_size = 10
         print(f"Time step size: {self.time_step_size}")
         # print(self.time_step_size)
         # self.time_step_size = int(1.0)
@@ -256,8 +257,8 @@ class ShockFlowAutoDataset(CfdAutoDataset):
                 all_labels.append(out)
                 all_case_ids.append(case_id)
 
-            if case_id > count_n:
-                break
+            # if case_id > count_n:
+            #     break
 
         self.inputs = torch.stack(all_inputs)  # (num_samples, 3, h, w)
         self.labels = torch.stack(all_labels)  # (num_samples, 1, h, w)
@@ -333,7 +334,7 @@ def get_shock_auto_datasets(
     norm_props: bool,
     norm_bc: bool,
     delta_time: float = 0.001,
-    stable_state_diff: float = 0.001,
+    stable_state_diff: float = 1e-8,
     seed: int = 0,
     load_splits: List[str] = ["train", "dev", "test"],
 ) -> Tuple[
