@@ -32,7 +32,9 @@ from args import Args
 
 from tree import quadtree_partition_parallel
     
-torch.cuda.set_device(1)
+GLOBAL_ARGS = Args().parse_args()
+
+torch.cuda.set_device(GLOBAL_ARGS.device)
 
 def sequential_sorting(patches_tensor, label_patches_tensor):
     # 获取 x, y, depth 的值并在 (k, k) 维度上进行平均
@@ -91,6 +93,63 @@ def plot_loss_curve(losses, epoch, output_dir, smooth=True, alpha=0.999):
 
     # 保存图像
     plt.savefig(output_dir / f"train_loss_epoch_{epoch}.png")
+    plt.close()
+
+def record_gradients_merged(model):
+    """记录每个模块的梯度范数，并进行合并."""
+    grad_info = {}
+
+    for name, param in model.named_parameters():
+        if param.grad is not None:
+            # 获取模块名称，比如 transformer.layers.0.self_attn
+            module_name = ".".join(name.split(".")[:3])  # 假设要合并 transformer.layers.X.* 的梯度
+            if module_name not in grad_info:
+                grad_info[module_name] = []
+            grad_info[module_name].append(param.grad.norm().item())
+
+    # 对相同模块的梯度求平均值
+    avg_grad_info = {key: np.mean(values) for key, values in grad_info.items()}
+
+    return avg_grad_info
+
+def plot_gradients_merged_with_smoothing(gradients_per_epoch, output_dir, epoch,
+                                         smooth=True, alpha=0.999):
+    """
+    可视化合并后的每个模块的梯度变化，并且可以选择在同一图中加上平滑曲线.
+
+    Parameters:
+    - gradients_per_epoch: 每个 epoch 记录的梯度
+    - output_dir: 保存路径
+    - epoch: 当前 epoch
+    - smooth: 是否在原始曲线上叠加平滑曲线
+    - alpha: 平滑系数
+    """
+    plt.figure(figsize=(10, 6))
+
+    # 获取所有模块名
+    layer_names = gradients_per_epoch[0].keys()
+
+    for layer_name in layer_names:
+        grads = [epoch_grad[layer_name] for epoch_grad in gradients_per_epoch]
+
+        # 绘制原始梯度曲线
+        # plt.plot(grads, label=f"{layer_name} (Original)", linestyle='-', alpha=0.6)
+
+        # 绘制平滑后的梯度曲线
+        if smooth:
+            smoothed_grads = smooth_curve(grads, alpha=alpha)
+            plt.plot(smoothed_grads, label=f"{layer_name} (Smoothed)", linestyle='--', linewidth=2)
+
+    plt.xlabel("Epoch")
+    plt.ylabel("Gradient L2 Norm (Averaged)")
+    plt.title(f"Averaged Gradient Norms up to Epoch {epoch}")
+    plt.yscale("log")  # 使用对数尺度查看梯度
+    plt.legend(loc="upper right", bbox_to_anchor=(1.3, 1))
+    plt.grid(True)
+
+    # 保存图像
+    plt.tight_layout()
+    plt.savefig(output_dir / f"averaged_gradient_norms_with_smoothing_epoch_{epoch}.png")
     plt.close()
 
 def collate_fn_orig_CFDBench(batch: list):
@@ -430,9 +489,13 @@ def evaluate(
             outputs: dict = model(**batch)
             loss: dict = outputs["loss"]
             preds: Tensor = outputs["preds"]  # (b, N, k, k, dim)
+            I_preds = inputs[:, :, :, :, :1] + model._output_normalizer.inverse(preds.reshape(-1, preds.shape[-1])).reshape(preds.shape)[:, :, :, :, :1]
+            pred_loss: dict = model.loss_fn(
+                labels=labels[:, :, :, :, :1], preds=I_preds
+            )
 
             for key in scores:
-                scores[key].append(loss[key].cpu().tolist())
+                scores[key].append(pred_loss[key].cpu().tolist())
                 
             all_preds.append(preds.cpu().detach())
 
@@ -503,7 +566,7 @@ def train(
         log_interval: int = 10,
         eval_interval: int = 2,
         measure_time: bool = False,
-        grad_clip_value: float = 20.0
+        grad_clip_value: float = 300.0
 ):
     """
     Main function for training.
@@ -518,7 +581,7 @@ def train(
     - measure_time: if `True`, will only run one epoch and print the time.
     """
     global trian_epoch
-    accumulation_step = 128
+    accumulation_step = 200
 
     train_loader = DataLoader(
         train_data, batch_size=batch_size, shuffle=True, collate_fn=collate_fn
@@ -537,45 +600,92 @@ def train(
     print(f"# step: {len(train_loader)}")
     print(f"# epoch: {num_epochs}")
 
+    start_time = time.time()
     global_step = 0
     train_losses = []
+    gradients_per_epoch = []
 
     for ep in range(num_epochs):
+        ep_start_time = time.time()
         ep_train_losses = []
         trian_epoch = ep
 
+        # accumulation_step = max(1, accumulation_step - 2)
+
         for step, batch in enumerate(train_loader):
+            # Forward
+            st = time.time()
             outputs: dict = model(**batch)
 
             # Backward
             loss: dict = outputs["loss"]
             loss["nmse"].backward()
 
+            # 梯度截断 (在这里加入梯度截断)
             nn_utils.clip_grad_norm_(model.parameters(), grad_clip_value)
 
-            optimizer.step()
-            optimizer.zero_grad()
+            # 记录梯度信息
+            gradients = record_gradients_merged(model)
+            gradients_per_epoch.append(gradients)
+
+            if (step + 1) % accumulation_step == 0:
+                optimizer.step()
+                optimizer.zero_grad()
             scheduler.step()
 
             inputs = batch["inputs"]  # (b, N, k, k, dim)
             labels = batch["label"]  # (b, N, k, k, dim)
             preds: Tensor = outputs["preds"]  # (b, N, k, k, dim)
-            
+
+
+            # Log
             ep_train_losses.append(loss["nmse"].item())
             global_step += 1
             if global_step % log_interval == 0:
+                
+                inputs = batch["inputs"]  # (b, N, k, k, dim)
+                labels = batch["label"]  # (b, N, k, k, dim)
+                if GLOBAL_ARGS.model == "MSTransformer":
+                    input_preds = labels[:, :, :, :, :] - inputs[:, :, :, :, :-3]
+                    temp = input_preds.clone()
+                    input_preds = model._output_normalizer(input_preds.reshape(-1, input_preds.shape[-1])).reshape(temp.shape)
+                    input_loss: dict = model.loss_fn(
+                        labels=torch.zeros_like(labels), preds=input_preds
+                    )
+                else:
+                    input_loss: dict = model.loss_fn(
+                        labels=labels, preds=inputs
+                    )
+                
                 log_info = dict(
                     ep=ep,
                     step=step,
-                    mse=f"{loss['mse'].item():.3e}",
-                    nmse=f"{loss['nmse'].item():.3e}",
+                    mse=f"{loss['mse'].item():.3e}/{input_loss['mse'].item():.3e}",
+                    nmse=f"{loss['nmse'].item():.3e}/{input_loss['nmse'].item():.3e}",
                     lr=f"{scheduler.get_last_lr()[0]:.3e}",
+                    time=round(time.time() - start_time),
                 )
                 print(log_info)
 
+        if (step + 1) % accumulation_step == 0:
+            optimizer.step()
+            optimizer.zero_grad()
+
+        # 可视化梯度曲线（可选，按需求设置）
+        plot_gradients_merged_with_smoothing(gradients_per_epoch, output_dir, ep)
+
+        if measure_time:
+            print("Memory usage:")
+            print(torch.cuda.memory_summary("cuda"))
+            print("Time usage:")
+            print(time.time() - ep_start_time)
+            exit()
+
+        # scheduler.step()
         train_losses += ep_train_losses
         plot_loss_curve(train_losses, ep, output_dir)
 
+        # Plot
         if (ep + 1) % eval_interval == 0:
             ckpt_dir = output_dir / f"ckpt-{ep}"
             ckpt_dir.mkdir(exist_ok=True, parents=True)
@@ -600,11 +710,13 @@ def train(
                 ep=ep,
                 train_loss=np.mean(ep_train_losses),
                 dev_loss=np.mean(dev_scores["all"]["nmse"]),  # type: ignore
+                time=time.time() - ep_start_time,
             )
             dump_json(ep_scores, ckpt_dir / "scores.json")
     print("====== Training done ======")
     dump_json(train_losses, output_dir / "train_losses.json")
     plot_loss(train_losses, output_dir / "train_losses.png", log=True)
+
 
 def main():
     args = Args().parse_args()
@@ -614,7 +726,7 @@ def main():
 
     output_dir = get_output_dir(args, is_auto=True)
     output_dir.mkdir(exist_ok=True, parents=True)
-    args.save(str(output_dir / "args.json"))
+    args.save(str(output_dir / "args.json"), with_reproducibility=False, repo_path=None)
 
     # Data
     print("Loading data...")
@@ -641,7 +753,7 @@ def main():
     print(f"Model has {num_params} parameters")
 
     if "train" in args.mode:
-        args.save(str(output_dir / "train_args.json"))
+        args.save(str(output_dir / "train_args.json"), with_reproducibility=False, repo_path=None)
         train(
             model,
             train_data=train_data,
@@ -657,7 +769,7 @@ def main():
             measure_time=args.measure_time,
         )
     if "test" in args.mode:
-        args.save(str(output_dir / "test_args.json"))
+        args.save(str(output_dir / "test_args.json"), with_reproducibility=False, repo_path=None)
         # Test
         load_best_ckpt(model, output_dir)
         test_dir = output_dir / "test"
